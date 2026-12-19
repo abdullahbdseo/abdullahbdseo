@@ -1,0 +1,280 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Firebase Project: abdullah-seo-cms
+//
+// Collection: cms_content
+// All documents in this collection follow the singleton envelope schema:
+//   - value: map or list (required, type depends on docId) - payload data
+//   - updatedAt: string (required, ISO 8601 format, 19..40 chars) - last update time
+//   (No other top-level fields are permitted.)
+//
+// Document Groups inside `cms_content`:
+//
+// 1. Sensitive Admin Credentials (UNCONDITIONALLY LOCKED)
+//    Document ID: `admin_credentials`
+//    Fields:
+//      - value: map { username: string, password: string, updatedAt: string }
+//      - updatedAt: string
+//    Access: allow read, write: if false;
+//    Admin authentication now prioritizes server-side env vars
+//    (ADMIN_USERNAME / ADMIN_PASSWORD / ADMIN_PASSWORD_HASH).
+//    IMPORTANT: Delete `cms_content/admin_credentials` from Firestore once
+//    Vercel environment variables are configured and verified.
+//
+// 2. Public CMS Content Documents (read client-side via lib/useLiveCMS.js)
+//    Document IDs (map value, max 100 keys):
+//      - siteSettings
+//      - backlinkCalculator  (used by app/tools/backlink-package-calculator/page.js)
+//    Document IDs (list value, max 500 items for blogPosts, max 200 items for others):
+//      - serviceCategories
+//      - services
+//      - faqs
+//      - testimonials
+//      - blogPosts
+//      - caseStudies
+//      - pricingRetainers
+//      - pricingPlans
+//      - processSteps
+//      - freeTools
+//    Access:
+//      - get: public (unauthenticated) single-document reads for lib/useLiveCMS.js
+//      - list: denied (prevents collection enumeration of non-public docs)
+//      - create/update: admin only (Firebase Auth custom claim admin == true) + validator
+//      - delete: admin only
+//
+// 3. Operational Documents (accessed server-side by lib/db.js)
+//    Document IDs (list value, max 1000 items):
+//      - orders            (contains client PII: name, email, payment info)
+//      - inquiries         (contains client PII: name, email, phone, message)
+//      - leads             (contains contact PII: email, phone, website_url)
+//      - auditLogs         (contains internal admin activity logs)
+//      - tool_usage_logs   (contains visitor IP addresses & user agents)
+//    Access:
+//      - get/create/update/delete: admin only (Firebase Auth custom claim admin == true)
+//        + validator on create/update
+//      - list: denied
+//
+// MIGRATION NOTE (CRITICAL):
+//   Currently, `lib/db.js`, `app/api/cms/route.js`, and `app/api/admin/cms/route.js`
+//   use the unauthenticated `firebase/firestore` client SDK (`request.auth == null`).
+//   Because Security Rules cannot distinguish an unauthenticated server route from
+//   an anonymous attacker on the public internet:
+//     - Unauthenticated reads/writes to `orders`, `inquiries`, `leads`, `auditLogs`,
+//       `tool_usage_logs`, and CMS writes are DENIED here to prevent PII leaks,
+//       unauthorized order tampering, and site defacement.
+//     - Collection-level `getDocs(collection(db, "cms_content"))` calls in
+//       `app/api/cms/route.js` and `app/api/admin/cms/route.js` are DENIED by
+//       `allow list: if false;` so `admin_credentials` and operational docs cannot
+//       be enumerated.
+//   To restore full server-side Firestore reads/writes securely:
+//     1. Migrate `lib/db.js`, `app/api/cms/route.js`, and `app/api/admin/cms/route.js`
+//        to `firebase-admin` (Admin SDK bypasses Security Rules server-side), OR
+//     2. Authenticate requests with Firebase Auth carrying custom claim `{ admin: true }`,
+//        AND replace `getDocs(collection(db, "cms_content"))` in public `/api/cms`
+//        with individual `getDoc()` calls for the explicit public CMS keys.
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request carries a verified Firebase Auth identity
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if user owns a user-scoped resource (reserved for future collections)
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if caller has a trusted server-assigned admin custom claim.
+    // Authority MUST come from request.auth.token, never request.resource.data.
+    function isAdmin() {
+      return isAuthenticated() && request.auth.token.admin == true;
+    }
+
+    // Verify uid field cannot be spoofed on create
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    // Ensure uid field cannot be changed on update
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    // Validate required top-level fields exist
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate document contains only allowed top-level fields (no schema pollution)
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate string length bounds on a field
+    function validStringLength(field, minLen, maxLen) {
+      return request.resource.data[field] is string &&
+        request.resource.data[field].size() >= minLen &&
+        request.resource.data[field].size() <= maxLen;
+    }
+
+    // Validate ISO 8601 date string format (YYYY-MM-DDTHH:MM:SS[.sss][Z|±HH:MM]).
+    // NOTE: Format check only; prefer Firestore `timestamp` type in future schemas.
+    function isValidDateString(dateStr) {
+      return dateStr is string &&
+        dateStr.size() >= 19 &&
+        dateStr.size() <= 40 &&
+        dateStr.matches("^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?(Z|[+-]\\d{2}:\\d{2})?$");
+    }
+
+    // Validate list type and enforce upper bound to prevent DoS / bloat
+    function isValidList(listVal, maxSize) {
+      return listVal is list && listVal.size() <= maxSize;
+    }
+
+    // Validate map type and enforce upper bound on top-level key count
+    function isValidMapSize(mapVal, maxKeys) {
+      return mapVal is map && mapVal.keys().size() <= maxKeys;
+    }
+
+    // Public CMS documents whose `value` is a map/object
+    function isPublicCmsMapKey(docId) {
+      return docId in [
+        'siteSettings',
+        'backlinkCalculator'
+      ];
+    }
+
+    // Public CMS documents whose `value` is a list/array
+    function isPublicCmsListKey(docId) {
+      return docId in [
+        'serviceCategories',
+        'services',
+        'faqs',
+        'testimonials',
+        'blogPosts',
+        'caseStudies',
+        'pricingRetainers',
+        'pricingPlans',
+        'processSteps',
+        'freeTools'
+      ];
+    }
+
+    // Union of all explicitly public CMS document IDs
+    function isPublicCmsKey(docId) {
+      return isPublicCmsMapKey(docId) || isPublicCmsListKey(docId);
+    }
+
+    // Operational / PII / logging document IDs managed by lib/db.js
+    function isOperationalKey(docId) {
+      return docId in [
+        'orders',
+        'inquiries',
+        'leads',
+        'auditLogs',
+        'tool_usage_logs'
+      ];
+    }
+
+    // ===============================================================
+    // Domain Validators (invoked on BOTH create and update)
+    // ===============================================================
+
+    // Strict top-level envelope validation for all `cms_content` documents
+    function isValidEnvelope(data) {
+      return hasRequiredFields(['value', 'updatedAt']) &&
+        hasOnlyAllowedFields(['value', 'updatedAt']) &&
+        isValidDateString(data.updatedAt);
+    }
+
+    // Validate public CMS content document writes.
+    // NOTE: Firestore CEL does not support looping over arbitrary array elements
+    // (e.g., all items in `blogPosts`). Inner element validation should be
+    // performed server-side in `firebase-admin` or after splitting arrays into
+    // dedicated subcollections/collections.
+    function isValidPublicCmsDoc(docId, data) {
+      return isValidEnvelope(data) && (
+        (isPublicCmsMapKey(docId) && isValidMapSize(data.value, 100)) ||
+        (docId == 'blogPosts' && isValidList(data.value, 500)) ||
+        (isPublicCmsListKey(docId) && docId != 'blogPosts' && isValidList(data.value, 200))
+      );
+    }
+
+    // Validate operational document writes (list capped at 1000 items to match
+    // lib/db.js trimming and mitigate resource exhaustion; Firestore also enforces
+    // a hard 1 MiB document size ceiling).
+    function isValidOperationalDoc(docId, data) {
+      return isOperationalKey(docId) &&
+        isValidEnvelope(data) &&
+        isValidList(data.value, 1000);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // CRITICAL: Unconditionally lock admin credentials document.
+    // Even authenticated admins cannot read or write this document via client SDK.
+    match /cms_content/admin_credentials {
+      allow read, write: if false;
+    }
+
+    // Per-document rules for `cms_content` (no sibling rule grants access to
+    // `admin_credentials` or unknown document IDs).
+    match /cms_content/{docId} {
+      // Never allow collection-level queries (blocks enumerating `admin_credentials`
+      // and operational/PII documents).
+      allow list: if false;
+
+      // Single-document reads:
+      // - Explicitly public CMS content docs: readable by anyone (for lib/useLiveCMS.js)
+      // - Operational/PII/log docs: admin custom claim ONLY
+      //   (Requires migrating lib/db.js to firebase-admin or Firebase Auth)
+      // - Everything else (including admin_credentials): DENIED
+      allow get: if docId != 'admin_credentials' && (
+        isPublicCmsKey(docId) ||
+        (isOperationalKey(docId) && isAdmin())
+      );
+
+      // Creates & updates require admin custom claim AND pass domain validator.
+      // (Requires migrating lib/db.js and app/api/admin/cms/route.js to
+      //  firebase-admin or authenticating with a Firebase Auth admin custom claim.)
+      allow create: if docId != 'admin_credentials' && isAdmin() && (
+        isValidPublicCmsDoc(docId, request.resource.data) ||
+        isValidOperationalDoc(docId, request.resource.data)
+      );
+
+      allow update: if docId != 'admin_credentials' && isAdmin() && (
+        isValidPublicCmsDoc(docId, request.resource.data) ||
+        isValidOperationalDoc(docId, request.resource.data)
+      );
+
+      // Deletes restricted to admin custom claim and known non-credential keys.
+      allow delete: if docId != 'admin_credentials' && isAdmin() && (
+        isPublicCmsKey(docId) ||
+        isOperationalKey(docId)
+      );
+    }
+
+    // ===============================================================
+    // Default Deny (all other collections, documents, and subcollections)
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

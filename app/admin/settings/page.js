@@ -119,7 +119,10 @@ export default function AdminSettingsPage() {
       setForm({ ...data.siteSettings });
     }
     // Fetch active admin username from backend
-    fetch("/api/admin/auth")
+    const authToken = typeof window !== "undefined" ? localStorage.getItem("admin_token") : null;
+    fetch("/api/admin/auth", {
+      headers: authToken ? { Authorization: `Bearer ${authToken}` } : {}
+    })
       .then((res) => res.json())
       .then((resData) => {
         if (resData.success && resData.username) {
@@ -175,9 +178,13 @@ export default function AdminSettingsPage() {
     setUpdatingCreds(true);
 
     try {
+      const authToken = typeof window !== "undefined" ? localStorage.getItem("admin_token") : null;
       const res = await fetch("/api/admin/auth", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {})
+        },
         body: JSON.stringify({
           action: "update_credentials",
           currentPassword: currentPass,
@@ -192,9 +199,7 @@ export default function AdminSettingsPage() {
         // Update local session
         if (typeof window !== "undefined") {
           localStorage.setItem("admin_custom_username", cleanUser);
-          if (newPass) {
-            localStorage.setItem("admin_custom_password", newPass);
-          }
+          localStorage.removeItem("admin_custom_password");
           const existingUser = localStorage.getItem("admin_user");
           let parsed = { name: "Abdullah Saleh", role: "Master Administrator" };
           if (existingUser) {

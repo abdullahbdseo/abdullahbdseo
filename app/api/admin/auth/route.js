@@ -11,6 +11,12 @@ export const revalidate = 0;
 const BANNED_IPS_FILE = path.join(process.cwd(), "lib", "banned-ips.json");
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000; // 30 days in milliseconds
 
+function isHttpsRequest(req) {
+  const proto = req.headers.get("x-forwarded-proto");
+  if (proto) return proto.split(",")[0].trim() === "https";
+  return req.url.startsWith("https://");
+}
+
 function getClientIp(req) {
   const forwarded = req.headers.get("x-forwarded-for");
   if (forwarded) return forwarded.split(",")[0].trim();
@@ -52,7 +58,6 @@ function checkIpBan(ip) {
         error: `নিরাপত্তা সতর্কতা: ভুল পাসওয়ার্ড দেওয়ার কারণে এই আইপি অ্যাড্রেসটি ৩০ দিনের জন্য ব্যান করা হয়েছে। বাকি সময়: ${daysLeft} দিন। (Security Alert: This IP is banned for 30 days due to incorrect password attempt. ${daysLeft} day(s) remaining).`
       };
     } else {
-      // Ban period expired, remove
       delete bans[ip];
       writeBannedIPs(bans);
     }
@@ -89,41 +94,74 @@ function hashPassword(password) {
   return `pbkdf2$${salt}$${hash}`;
 }
 
-// Verify Password (handles both PBKDF2 hashed and legacy plaintext with auto-upgrade)
+// Constant-time string comparison (avoids leaking length via timing or throwing RangeError)
+function safeEqualString(a, b) {
+  const hashA = crypto.createHash("sha256").update(String(a)).digest();
+  const hashB = crypto.createHash("sha256").update(String(b)).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+// Verify Password (handles both PBKDF2 hashed and legacy plaintext safely)
 function verifyPassword(inputPassword, storedPassword) {
-  if (!storedPassword) return false;
+  if (!storedPassword || typeof storedPassword !== "string") return false;
 
   if (storedPassword.startsWith("pbkdf2$")) {
     const parts = storedPassword.split("$");
-    if (parts.length === 3) {
+    if (parts.length === 3 && parts[1] && parts[2]) {
       const salt = parts[1];
       const originalHash = parts[2];
       const inputHash = crypto.pbkdf2Sync(inputPassword, salt, 100000, 64, "sha512").toString("hex");
-      return crypto.timingSafeEqual(Buffer.from(inputHash), Buffer.from(originalHash));
+      const bufInput = Buffer.from(inputHash, "utf8");
+      const bufOrig = Buffer.from(originalHash, "utf8");
+      if (bufInput.length !== bufOrig.length) return false;
+      return crypto.timingSafeEqual(bufInput, bufOrig);
     }
+    return false;
   }
 
-  // Fallback for legacy plaintext password
-  return inputPassword === storedPassword;
+  return safeEqualString(inputPassword, storedPassword);
 }
 
 export async function GET(req) {
   try {
     const { searchParams } = new URL(req.url);
     const action = searchParams.get("action");
+    const isAuthed = verifyAdminAuth(req);
 
     // Optional admin check for banned IPs list
-    if (action === "banned_list" && verifyAdminAuth(req)) {
+    if (action === "banned_list") {
+      if (!isAuthed) {
+        return NextResponse.json({ success: false, error: "Unauthorized access" }, { status: 401 });
+      }
       return NextResponse.json({ success: true, bannedIps: readBannedIPs() });
     }
 
-    const creds = await DB.getAdminCredentials();
-    const storedPass = creds?.password || "admin123";
-    const isCustom = storedPass.startsWith("pbkdf2$") || storedPass !== "admin123";
+    const meta = await DB.getAdminCredentialsMeta();
+    const isConfigured = meta.source === "env" || meta.source === "firestore" || meta.source === "local";
+
+    // Never leak admin username to unauthenticated callers
+    if (!isAuthed) {
+      return NextResponse.json({
+        success: true,
+        authenticated: false,
+        configured: isConfigured,
+        source: meta.source
+      });
+    }
+
+    const activeCreds = meta.credentials || {
+      username: "admin@seoservice.local",
+      password: "admin123"
+    };
+    const storedPass = activeCreds.password || "admin123";
+    const isCustom = storedPass.startsWith("pbkdf2$") || storedPass !== "admin123" || meta.source === "env";
 
     return NextResponse.json({
       success: true,
-      username: creds?.username || "admin@seoservice.local",
+      authenticated: true,
+      configured: isConfigured,
+      source: meta.source,
+      username: activeCreds.username || "admin@seoservice.local",
       hasCustomPassword: isCustom
     });
   } catch (error) {
@@ -133,13 +171,11 @@ export async function GET(req) {
 
 export async function POST(req) {
   const ip = getClientIp(req);
+  const isProd = process.env.NODE_ENV === "production" || Boolean(process.env.VERCEL);
 
   try {
     const body = await req.json();
     const { action } = body;
-    const creds = await DB.getAdminCredentials();
-    const storedPassword = creds?.password || "admin123";
-    const activeUsername = (creds?.username || "admin@seoservice.local").trim().toLowerCase();
 
     // 1. LOGOUT ACTION
     if (action === "logout") {
@@ -148,7 +184,7 @@ export async function POST(req) {
         name: "admin_session",
         value: "",
         httpOnly: true,
-        secure: process.env.NODE_ENV === "production",
+        secure: isHttpsRequest(req),
         sameSite: "lax",
         path: "/",
         maxAge: 0
@@ -173,7 +209,9 @@ export async function POST(req) {
       return NextResponse.json({ success: true, message: `IP ${targetIp} has been unbanned successfully.` });
     }
 
-    // 3. LOGIN ACTION (1 wrong attempt = 30 days ban)
+    const meta = await DB.getAdminCredentialsMeta();
+
+    // 3. LOGIN ACTION (1 wrong attempt = 30 days ban when credential store is properly configured)
     if (action === "login") {
       // Check if this IP is already banned
       const banCheck = checkIpBan(ip);
@@ -181,16 +219,44 @@ export async function POST(req) {
         return NextResponse.json({ success: false, error: banCheck.error }, { status: 403 });
       }
 
+      // Never fall back to default admin123 or falsely ban the owner when server config / Firestore fails
+      if (meta.source === "firestore_error") {
+        return NextResponse.json(
+          {
+            success: false,
+            error: "সার্ভার কনফিগারেশন সমস্যা: Firestore থেকে admin_credentials পড়া যাচ্ছে না। (Firestore read failed. Set ADMIN_USERNAME / ADMIN_PASSWORD env vars in Vercel or fix Firestore Rules, then redeploy)."
+          },
+          { status: 503 }
+        );
+      }
+
+      if ((meta.source === "unconfigured" || meta.source === "firestore_missing") && isProd) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: "সার্ভার কনফিগারেশন সমস্যা: Vercel-এ ADMIN_USERNAME / ADMIN_PASSWORD (অথবা NEXT_PUBLIC_FIREBASE_*) Environment Variables সেট করা নেই। (Missing server env vars in Vercel)."
+          },
+          { status: 503 }
+        );
+      }
+
+      const activeCreds = meta.credentials || {
+        username: "admin@seoservice.local",
+        password: "admin123"
+      };
+      const storedPassword = activeCreds.password || "admin123";
+      const activeUsername = (activeCreds.username || "admin@seoservice.local").trim().toLowerCase();
+
       const usernameInput = (body.username || "").trim().toLowerCase();
       const passwordInput = (body.password || "").trim();
 
-      const isUserMatch = usernameInput === activeUsername;
+      const isUserMatch = safeEqualString(usernameInput, activeUsername);
       const isPassMatch = verifyPassword(passwordInput, storedPassword);
 
       // Successful login
       if (isUserMatch && isPassMatch) {
-        // Auto-upgrade legacy plaintext password to secure PBKDF2 hash
-        if (!storedPassword.startsWith("pbkdf2$")) {
+        // Auto-upgrade legacy plaintext password to secure PBKDF2 hash (only for Firestore/local store, not env)
+        if ((meta.source === "firestore" || meta.source === "local") && !storedPassword.startsWith("pbkdf2$")) {
           try {
             await DB.updateAdminCredentials({
               username: activeUsername,
@@ -220,7 +286,7 @@ export async function POST(req) {
           name: "admin_session",
           value: sessionToken,
           httpOnly: true,
-          secure: process.env.NODE_ENV === "production",
+          secure: isHttpsRequest(req),
           sameSite: "lax",
           path: "/",
           maxAge: 7 * 24 * 60 * 60 // 7 days
@@ -246,15 +312,47 @@ export async function POST(req) {
       );
     }
 
-    // 4. UPDATE CREDENTIALS ACTION
+    // 4. UPDATE CREDENTIALS ACTION (Authenticated admins only)
     if (action === "update_credentials") {
+      if (!verifyAdminAuth(req)) {
+        return NextResponse.json(
+          { success: false, error: "Unauthorized access. Please sign in first." },
+          { status: 401 }
+        );
+      }
+
+      if (meta.source === "env") {
+        return NextResponse.json(
+          {
+            success: false,
+            error: "Admin credentials are managed via server Environment Variables (ADMIN_USERNAME / ADMIN_PASSWORD or ADMIN_PASSWORD_HASH). Update them in Vercel Dashboard → Settings → Environment Variables and redeploy."
+          },
+          { status: 400 }
+        );
+      }
+
+      if (meta.source === "firestore_error" || (meta.source === "unconfigured" && isProd)) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: "Cannot update credentials because Firestore is not reachable or configured. Set ADMIN_USERNAME / ADMIN_PASSWORD in Vercel Environment Variables."
+          },
+          { status: 503 }
+        );
+      }
+
+      const activeCreds = meta.credentials || {
+        username: "admin@seoservice.local",
+        password: "admin123"
+      };
+      const storedPassword = activeCreds.password || "admin123";
+
       const { currentPassword, newUsername, newPassword } = body;
 
       const cleanCurrentPass = (currentPassword || "").trim();
       const cleanNewUser = (newUsername || "").trim().toLowerCase();
       const cleanNewPass = (newPassword || "").trim();
 
-      // Verify current password with secure verification
       if (!verifyPassword(cleanCurrentPass, storedPassword)) {
         return NextResponse.json(
           { success: false, error: "Current password does not match." },
@@ -277,7 +375,6 @@ export async function POST(req) {
             { status: 400 }
           );
         }
-        // Always hash newly set passwords with salt
         updatedPassword = hashPassword(cleanNewPass);
       }
 
