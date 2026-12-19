@@ -1,8 +1,12 @@
 import { NextResponse } from "next/server";
 import { submitToIndexNow, SITE_HOST } from "@/lib/indexnow";
 import { services, caseStudies, blogPosts } from "@/lib/data";
+import { verifyAdminAuth } from "@/lib/auth-guard";
 
 export async function POST(request) {
+  if (!verifyAdminAuth(request)) {
+    return NextResponse.json({ success: false, error: "Unauthorized access" }, { status: 401 });
+  }
   try {
     const body = await request.json().catch(() => ({}));
     let urlsToSubmit = [];

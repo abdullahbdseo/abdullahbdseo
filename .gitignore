@@ -31,3 +31,10 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# sensitive backups & runtime state
+database/backups/
+database/seoservice_db_backup_latest.sql
+legacy_php/database/backups/
+legacy_php/database/seoservice_db_backup_latest.sql
+lib/banned-ips.json

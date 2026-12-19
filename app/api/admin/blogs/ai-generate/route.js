@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
+import { verifyAdminAuth } from "@/lib/auth-guard";
 
 export async function POST(req) {
+  if (!verifyAdminAuth(req)) {
+    return NextResponse.json({ success: false, error: "Unauthorized access" }, { status: 401 });
+  }
   try {
     const body = await req.json();
     const {

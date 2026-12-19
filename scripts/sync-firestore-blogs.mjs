@@ -10,13 +10,25 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const cmsJsonPath = path.join(__dirname, '..', 'lib', 'cms-data.json');
 
+function loadLocalEnv() {
+  const envPath = path.join(__dirname, '..', '.env.local');
+  if (!fs.existsSync(envPath)) return;
+  for (const line of fs.readFileSync(envPath, 'utf-8').split(/\r?\n/)) {
+    const match = line.match(/^([^#=]+)=(.*)$/);
+    if (match && !process.env[match[1].trim()]) {
+      process.env[match[1].trim()] = match[2].trim();
+    }
+  }
+}
+loadLocalEnv();
+
 const firebaseConfig = {
-  apiKey: "AIzaSyAch7gz1ScVM22HW13TnCBg66soOAoLVtk",
-  authDomain: "abdullah-seo-cms.firebaseapp.com",
-  projectId: "abdullah-seo-cms",
-  storageBucket: "abdullah-seo-cms.firebasestorage.app",
-  messagingSenderId: "20622347219",
-  appId: "1:20622347219:web:a9d97636f447eeb23f3d26",
+  apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY,
+  authDomain: process.env.NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN,
+  projectId: process.env.NEXT_PUBLIC_FIREBASE_PROJECT_ID,
+  storageBucket: process.env.NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET,
+  messagingSenderId: process.env.NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID,
+  appId: process.env.NEXT_PUBLIC_FIREBASE_APP_ID,
 };
 
 export async function syncBlogPostsToFirestore() {

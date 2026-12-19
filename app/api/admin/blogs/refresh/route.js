@@ -1,7 +1,11 @@
 import { NextResponse } from "next/server";
 import { refreshOldBlogs } from "@/scripts/refresh-old-blogs.mjs";
+import { verifyAdminAuth } from "@/lib/auth-guard";
 
-export async function POST() {
+export async function POST(request) {
+  if (!verifyAdminAuth(request)) {
+    return NextResponse.json({ success: false, error: "Unauthorized access" }, { status: 401 });
+  }
   try {
     const result = refreshOldBlogs();
     return NextResponse.json({
