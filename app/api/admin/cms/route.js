@@ -1,8 +1,12 @@
 import { NextResponse } from "next/server";
 import fs from "fs";
 import path from "path";
-import { db, isFirebaseConfigured } from "@/lib/firebase";
-import { doc, getDoc, setDoc, getDocs, collection } from "firebase/firestore";
+import {
+  PUBLIC_CMS_KEYS,
+  readCmsDocsByKeys,
+  writeCmsDoc,
+  isServerFirestoreAvailable,
+} from "@/lib/firebase-admin";
 import { verifyAdminAuth } from "@/lib/auth-guard";
 
 const CMS_JSON_FILE = path.join(process.cwd(), "lib", "cms-data.json");
@@ -17,7 +21,6 @@ function readCMSData() {
     const raw = fs.readFileSync(CMS_JSON_FILE, "utf-8");
     return JSON.parse(raw);
   }
-  // Fallback: return empty structure
   return {
     siteSettings: {},
     serviceCategories: [],
@@ -38,7 +41,6 @@ function writeCMSData(data) {
   fs.writeFileSync(CMS_JSON_FILE, JSON.stringify(data, null, 2), "utf-8");
 }
 
-// Rebuild lib/data.js from the JSON data
 function rebuildDataJs(data) {
   const lines = [];
   lines.push(`// lib/data.js - Central Data Store`);
@@ -88,43 +90,35 @@ function serializeJS(val, depth) {
 
   if (Array.isArray(val)) {
     if (val.length === 0) return "[]";
-    const items = val.map(item => `${childIndent}${serializeJS(item, depth + 1)}`).join(",\n");
+    const items = val.map((item) => `${childIndent}${serializeJS(item, depth + 1)}`).join(",\n");
     return `[\n${items}\n${indent}]`;
   }
 
   if (typeof val === "object") {
     const keys = Object.keys(val);
     if (keys.length === 0) return "{}";
-    const entries = keys.map(k => `${childIndent}${k}: ${serializeJS(val[k], depth + 1)}`).join(",\n");
+    const entries = keys.map((k) => `${childIndent}${k}: ${serializeJS(val[k], depth + 1)}`).join(",\n");
     return `{\n${entries}\n${indent}}`;
   }
 
   return JSON.stringify(val);
 }
 
-// GET: Return CMS data from Firestore (if configured) or local file
+// GET: Return CMS content documents (excludes sensitive admin_credentials / PII docs)
 export async function GET(request) {
   if (!checkAuth(request)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
   try {
-    let localData = readCMSData();
+    const localData = readCMSData();
 
-    // Check Cloud Firestore if configured
-    if (isFirebaseConfigured() && db) {
+    if (isServerFirestoreAvailable()) {
       try {
-        const querySnapshot = await getDocs(collection(db, "cms_content"));
-        if (!querySnapshot.empty) {
-          const cloudData = { ...localData };
-          querySnapshot.forEach((docSnap) => {
-            const docData = docSnap.data();
-            if (docData && docData.value !== undefined) {
-              cloudData[docSnap.id] = docData.value;
-            }
-          });
+        const cloudDocs = await readCmsDocsByKeys(PUBLIC_CMS_KEYS);
+        if (Object.keys(cloudDocs).length > 0) {
+          const cloudData = { ...localData, ...cloudDocs };
 
-          // Ensure built-in tools like backlink-package-calculator are merged if cloud has older array
           if (Array.isArray(cloudData.freeTools) && Array.isArray(localData.freeTools)) {
             const existingSlugs = new Set(cloudData.freeTools.map((t) => t.slug));
             localData.freeTools.forEach((defaultTool) => {
@@ -151,7 +145,7 @@ export async function GET(request) {
   }
 }
 
-// POST: Update a section in CMS data (Cloud Firestore + local files)
+// POST: Update CMS content section (uses Firebase Admin SDK when configured)
 export async function POST(request) {
   if (!checkAuth(request)) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -161,28 +155,33 @@ export async function POST(request) {
     const body = await request.json();
     const { section, value } = body;
 
+    // Never allow modifying admin_credentials or operational docs via generic CMS endpoint
+    if (section && !PUBLIC_CMS_KEYS.includes(section)) {
+      return NextResponse.json({ error: `Invalid or protected CMS section: ${section}` }, { status: 400 });
+    }
+
     const currentData = readCMSData();
+    const updates = {};
 
     if (section && value !== undefined) {
       currentData[section] = value;
-    } else if (body.data) {
-      Object.assign(currentData, body.data);
+      updates[section] = value;
+    } else if (body.data && typeof body.data === "object") {
+      for (const key of Object.keys(body.data)) {
+        if (PUBLIC_CMS_KEYS.includes(key)) {
+          currentData[key] = body.data[key];
+          updates[key] = body.data[key];
+        }
+      }
     }
 
-    // 1. Write to Firebase Cloud Firestore if configured
+    // 1. Write to Firebase Cloud Firestore (Admin SDK when configured)
     let savedToCloud = false;
-    if (isFirebaseConfigured() && db) {
+    if (isServerFirestoreAvailable() && Object.keys(updates).length > 0) {
       try {
-        if (section && value !== undefined) {
-          const docRef = doc(db, "cms_content", section);
-          await setDoc(docRef, { value, updatedAt: new Date().toISOString() });
-          savedToCloud = true;
-        } else if (body.data) {
-          for (const key of Object.keys(body.data)) {
-            const docRef = doc(db, "cms_content", key);
-            await setDoc(docRef, { value: body.data[key], updatedAt: new Date().toISOString() });
-          }
-          savedToCloud = true;
+        for (const [key, val] of Object.entries(updates)) {
+          const backend = await writeCmsDoc(key, val);
+          if (backend !== "none") savedToCloud = true;
         }
       } catch (fbErr) {
         console.warn("Firestore save error:", fbErr.message);

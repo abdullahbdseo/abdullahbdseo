@@ -137,7 +137,7 @@ export async function GET(req) {
     }
 
     const meta = await DB.getAdminCredentialsMeta();
-    const isConfigured = meta.source === "env" || meta.source === "firestore" || meta.source === "local";
+    const isConfigured = meta.source === "env" || meta.source === "firestore" || meta.source === "firestore_admin" || meta.source === "local";
 
     // Never leak admin username to unauthenticated callers
     if (!isAuthed) {
@@ -256,7 +256,7 @@ export async function POST(req) {
       // Successful login
       if (isUserMatch && isPassMatch) {
         // Auto-upgrade legacy plaintext password to secure PBKDF2 hash (only for Firestore/local store, not env)
-        if ((meta.source === "firestore" || meta.source === "local") && !storedPassword.startsWith("pbkdf2$")) {
+        if ((meta.source === "firestore" || meta.source === "firestore_admin" || meta.source === "local") && !storedPassword.startsWith("pbkdf2$")) {
           try {
             await DB.updateAdminCredentials({
               username: activeUsername,
